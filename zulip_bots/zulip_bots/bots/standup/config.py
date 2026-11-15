@@ -17,7 +17,7 @@ class Config:
 
         # AI Configuration (Groq API - much cheaper than OpenAI)
         self.groq_api_key = os.getenv('GROQ_API_KEY')
-        self.groq_model = os.getenv('GROQ_MODEL', 'llama-3.1-8b-instant')
+        self.groq_model = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')
 
         # Database Configuration (SQLite)
         self.sqlite_db_path = os.getenv('SQLITE_DB_PATH')  # Optional, defaults to local file

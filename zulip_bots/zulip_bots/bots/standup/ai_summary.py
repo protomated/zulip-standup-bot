@@ -2,8 +2,43 @@ import os
 import logging
 import json
 import datetime
+import re
 from typing import Any, Dict, List, Optional
 import requests
+
+
+_EMPTY_BLOCKERS = {'', 'none', 'no', 'n/a', 'na', 'nil', 'nothing', 'no blockers', 'no blocker', '-'}
+
+
+def is_empty_blocker(text: Optional[str]) -> bool:
+    """True if a blocker answer means 'no blockers'."""
+    return (text or '').strip().strip('.!').lower() in _EMPTY_BLOCKERS
+
+
+def to_bullets(text: Optional[str], label: str = "") -> List[str]:
+    """
+    Turn free text into clean bullet lines: strips a repeated leading label
+    (e.g. 'Yesterday: Yesterday:'), stray '*'/'-'/'•' markers, and splits on newlines.
+    """
+    text = (text or '').strip()
+    if not text:
+        return []
+    lines = []
+    for raw in text.splitlines():
+        line = re.sub(r'^\s*(?:[*\-\u2022]+\s*)+', '', raw).strip()
+        if label:
+            line = re.sub(rf'^(?:{re.escape(label)}\s*:\s*)+', '', line, flags=re.I).strip()
+            if line.lower() == label.lower():  # bare label line, no content
+                continue
+        if line:
+            lines.append(line[0].upper() + line[1:])
+    return lines
+
+
+def _section(title: str, bullets: List[str]) -> str:
+    body = "\n".join(f"* {b}" for b in bullets) if bullets else "* _No update_"
+    return f"**{title}**\n{body}\n\n"
+
 
 class GroqSummaryGenerator:
     """
@@ -13,7 +48,7 @@ class GroqSummaryGenerator:
     def __init__(self):
         self.api_key = os.getenv('GROQ_API_KEY')
         self.api_base = "https://api.groq.com/openai/v1"
-        self.model = os.getenv('GROQ_MODEL', 'llama-3.1-8b-instant')  # Fast, cheap model
+        self.model = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')  # Fast, cheap model
 
         if not self.api_key:
             logging.warning("GROQ_API_KEY not set. AI summary generation will not be available.")
@@ -39,46 +74,38 @@ class GroqSummaryGenerator:
 
             # Create the prompt optimized for Llama
             last_day_label = last_day_description.capitalize()
-            prompt = f"""You are an assistant that creates concise team standup summaries.
+            prompt = f"""You are an assistant that formats team standup updates for a Zulip channel.
 
-Analyze these standup responses and create a brief summary with:
-1. Key work completed {last_day_description}
-2. Today's planned work
-3. Any blockers that need attention
+Produce a clean, per-person summary with light cleanup ONLY:
+- Keep each person's own meaning, wording and specifics (numbers, names, times, tools). Do not invent or drop facts.
+- Fix typos, grammar and capitalization. Remove repeated labels (e.g. "Yesterday: Yesterday:"), greetings ("Good morning") and stray "*" or "-" characters.
+- Split run-on text into short bullets (one idea per bullet). Do not merge different people's updates.
+- If a blocker is empty, "none", "no", "n/a" or similar, OMIT the Blockers line for that person.
+- If nothing was reported for a field, write "_No update_".
 
-Keep it concise and highlight important items. Use bullet points for clarity.
+Output EXACTLY this Markdown structure and nothing else:
 
-Here's an example of a response:
-```
-##### Key Work Completed {last_day_label}:
-* **User**:
+### Highlights
+* 2-3 short bullets: cross-cutting issues mentioned by several people, wins (e.g. demos booked), and anyone who needs help. Omit this whole section if there is nothing notable.
 
-  * Summary 1
+### ⚠️ Blockers
+* **Name**: blocker (include this section ONLY if at least one real blocker exists)
 
-  * Summary 2
+---
 
-* **Another User**:
+#### Name
+**{last_day_label}**
+* bullet
+* bullet
 
-  * Summary 1
+**Today**
+* bullet
+* bullet
 
-  * Summary 2
+**Blockers**
+* blocker (only if a real blocker exists)
 
-##### Today's Planned Work:
-* **User**:
-
-  * Summary 1
-
-  * Summary 2
-
-* **Another User**:
-
-  * Summary 1
-
-  * Summary 2
-
-##### Blockers:
-* **User**: Blocker Summary
-```
+(repeat the "#### Name" block for every person, in the order given)
 
 Standup Responses:
 {formatted_responses}
@@ -120,11 +147,17 @@ Summary:"""
                         "content": prompt
                     }
                 ],
-                "max_tokens": 500,  # Keep it concise
+                "max_tokens": 1500,  # Room for per-person detail
                 "temperature": 0.3,  # Lower temperature for consistent summaries
                 "top_p": 1,
                 "stream": False
             }
+
+            # gpt-oss models are reasoning models: keep reasoning short so the
+            # token budget goes to the summary, and hide it from the output.
+            if 'gpt-oss' in self.model:
+                payload["reasoning_effort"] = os.getenv('GROQ_REASONING_EFFORT', 'low')
+                payload["include_reasoning"] = False
 
             response = requests.post(
                 f"{self.api_base}/chat/completions",
@@ -133,6 +166,8 @@ Summary:"""
                 timeout=30
             )
 
+            if not response.ok:
+                logging.error(f"Groq API error {response.status_code} for model {self.model}: {response.text[:500]}")
             response.raise_for_status()
 
             result = response.json()
@@ -157,41 +192,33 @@ Summary:"""
         if not responses:
             return "No standup responses were received today."
 
-        # Create the summary
         today = datetime.datetime.now().strftime('%Y-%m-%d')
-        summary = f"# Daily Standup Summary - {today}\n\n"
-        summary += f"**Participants:** {len(responses)}\n\n"
+        day_label = last_day_description.capitalize()
 
-        # Add individual updates
-        summary += "## Individual Updates\n\n"
+        real_blockers = [
+            (r.get('name', 'Unknown'), to_bullets(r.get('blockers'), 'Blockers'))
+            for r in responses if not is_empty_blocker(r.get('blockers'))
+        ]
 
-        for response in responses:
-            name = response.get('name', 'Unknown')
-            yesterday = response.get('yesterday', 'No response')
-            today_work = response.get('today', 'No response')
-            blockers = response.get('blockers', 'None')
+        summary = f"### Daily Standup Summary - {today}\n"
+        summary += f"{len(responses)} participant(s)\n\n"
 
-            day_label = last_day_description.capitalize()
-            summary += f"### {name}\n"
-            summary += f"**{day_label}:** {yesterday}\n"
-            summary += f"**Today:** {today_work}\n"
-            summary += f"**Blockers:** {blockers}\n\n"
+        if real_blockers:
+            summary += "### ⚠️ Blockers\n"
+            for name, bullets in real_blockers:
+                summary += f"* **{name}**: {' '.join(bullets)}\n"
+            summary += "\n"
 
-        # Add blockers section if any exist
-        blockers_exist = any(
-            response.get('blockers', 'None').lower() not in ['none', 'no', 'n/a', '']
-            for response in responses
-        )
+        summary += "---\n\n"
 
-        if blockers_exist:
-            summary += "## ⚠️ Blockers Requiring Attention\n\n"
-            for response in responses:
-                name = response.get('name', 'Unknown')
-                blockers = response.get('blockers', 'None')
-                if blockers.lower() not in ['none', 'no', 'n/a', '']:
-                    summary += f"- **{name}:** {blockers}\n"
+        for r in responses:
+            summary += f"#### {r.get('name', 'Unknown')}\n"
+            summary += _section(day_label, to_bullets(r.get('yesterday'), day_label))
+            summary += _section("Today", to_bullets(r.get('today'), 'Today'))
+            if not is_empty_blocker(r.get('blockers')):
+                summary += _section("Blockers", to_bullets(r.get('blockers'), 'Blockers'))
 
-        return summary
+        return summary.rstrip() + "\n"
 
 # Create a singleton instance
 summary_generator = GroqSummaryGenerator()

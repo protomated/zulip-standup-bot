@@ -468,7 +468,7 @@ OPENAI_MODEL=gpt-3.5-turbo
 
 # Groq (faster, lower cost)
 GROQ_API_KEY=gsk-your-key-here
-GROQ_MODEL=llama-3.1-8b-instant
+GROQ_MODEL=openai/gpt-oss-120b
 ```
 
 ## 🔧 Customization

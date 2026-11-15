@@ -129,7 +129,7 @@ ZULIP_SITE=https://your-zulip.com
 ```bash
 # AI Summaries
 GROQ_API_KEY=gsk_your_groq_key
-GROQ_MODEL=llama-3.1-8b-instant
+GROQ_MODEL=openai/gpt-oss-120b
 
 # Database
 SQLITE_DB_PATH=./data/standup.db
