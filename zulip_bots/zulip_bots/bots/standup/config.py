@@ -15,9 +15,11 @@ class Config:
         self.zulip_site = os.getenv('ZULIP_SITE')
         self.zulip_bot_name = os.getenv('ZULIP_BOT_NAME', 'Standup Bot')
 
-        # AI Configuration (Groq API - much cheaper than OpenAI)
+        # AI Configuration (OpenAI-compatible: Novita by default, Groq supported)
+        self.novita_api_key = os.getenv('NOVITA_API_KEY')
         self.groq_api_key = os.getenv('GROQ_API_KEY')
-        self.groq_model = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')
+        self.llm_provider = os.getenv('LLM_PROVIDER')
+        self.llm_model = os.getenv('LLM_MODEL')
 
         # Database Configuration (SQLite)
         self.sqlite_db_path = os.getenv('SQLITE_DB_PATH')  # Optional, defaults to local file
@@ -68,9 +70,9 @@ class Config:
         if missing_vars:
             logging.warning(f"Missing required environment variables: {', '.join(missing_vars)}")
 
-        # Log warning for missing Groq API key
-        if not self.groq_api_key:
-            logging.warning("GROQ_API_KEY not set. AI summary generation will not be available.")
+        # Log warning for missing LLM API key
+        if not (self.novita_api_key or self.groq_api_key):
+            logging.warning("NOVITA_API_KEY / GROQ_API_KEY not set. AI summary generation will not be available.")
 
         # Log warning for missing SQLite path (but it's optional)
         if not self.sqlite_db_path:
@@ -81,8 +83,10 @@ class Config:
         Get the bot configuration as a dictionary.
         """
         return {
+            'novita_api_key': self.novita_api_key,
             'groq_api_key': self.groq_api_key,
-            'groq_model': self.groq_model,
+            'llm_provider': self.llm_provider,
+            'llm_model': self.llm_model,
             'default_timezone': self.default_timezone,
             'default_prompt_time': self.default_prompt_time,
             'default_cutoff_time': self.default_cutoff_time,

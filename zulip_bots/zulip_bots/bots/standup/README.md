@@ -6,7 +6,7 @@ A production-ready bot for automating daily team standups in Zulip. Features aut
 
 - **Automated Scheduling**: Daily prompts, reminders, and summaries
 - **Multi-timezone Support**: Each user can set their own timezone
-- **AI-Powered Summaries**: Uses Groq API for intelligent team summaries
+- **AI-Powered Summaries**: Uses DeepSeek V4.1 Flash on Novita AI (or Groq) for intelligent team summaries
 - **SQLite Persistence**: Reliable data storage with automatic cleanup
 - **Production Ready**: Error handling, logging, health checks
 - **Easy Deployment**: Docker and CapRover support
@@ -110,7 +110,7 @@ This activates standup with default times (09:30 prompt, 11:45 reminder, 12:45 s
 - Daily maintenance and cleanup
 
 ### AI Integration
-- Groq API for fast, cost-effective summaries
+- Novita AI / Groq (OpenAI-compatible) for fast, cost-effective summaries
 - Fallback to manual summaries when AI unavailable
 - Intelligent parsing of team responses
 
@@ -128,8 +128,9 @@ ZULIP_SITE=https://your-zulip.com
 **Optional:**
 ```bash
 # AI Summaries
-GROQ_API_KEY=gsk_your_groq_key
-GROQ_MODEL=openai/gpt-oss-120b
+NOVITA_API_KEY=your_novita_key
+LLM_MODEL=deepseek/deepseek-v4.1-flash
+# or: GROQ_API_KEY=gsk_your_groq_key
 
 # Database
 SQLITE_DB_PATH=./data/standup.db
@@ -232,7 +233,7 @@ db.cleanup_old_data(days_to_keep=30)
 4. Use `/standup test-prompt` to test manually
 
 ### AI Summaries Not Working
-1. Verify `GROQ_API_KEY` is set
+1. Verify `NOVITA_API_KEY` (or `GROQ_API_KEY`) is set
 2. Check API key has sufficient credits
 3. Bot will fall back to manual summaries
 

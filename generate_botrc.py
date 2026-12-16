@@ -13,6 +13,7 @@ def generate_botrc():
     zulip_email = os.getenv('ZULIP_EMAIL')
     zulip_api_key = os.getenv('ZULIP_API_KEY')
     zulip_site = os.getenv('ZULIP_SITE')
+    novita_api_key = os.getenv('NOVITA_API_KEY', '')
     groq_api_key = os.getenv('GROQ_API_KEY', '')
     default_timezone = os.getenv('DEFAULT_TIMEZONE', 'Africa/Lagos')
     
@@ -35,6 +36,7 @@ key={zulip_api_key}
 site={zulip_site}
 
 # Additional configuration
+novita_api_key={novita_api_key}
 groq_api_key={groq_api_key}
 default_timezone={default_timezone}
 """

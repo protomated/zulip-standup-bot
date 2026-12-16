@@ -88,13 +88,19 @@ class StandupHandler(AbstractBotHandler):
 
             logging.info(f"✅ Configuration loaded: {len(self.config_info)} settings")
 
-            # Set up AI summary if available
-            groq_api_key = self.config_info.get('groq_api_key')
-            if groq_api_key:
-                os.environ['GROQ_API_KEY'] = groq_api_key
-                logging.info("🤖 AI summary generation enabled")
+            # Set up AI summary: keys may come from botserverrc rather than the
+            # environment, so export them and rebuild the generator (the module
+            # singleton was created at import time, before this config existed).
+            for cfg_key, env_key in [('novita_api_key', 'NOVITA_API_KEY'), ('groq_api_key', 'GROQ_API_KEY'),
+                                     ('llm_provider', 'LLM_PROVIDER'), ('llm_model', 'LLM_MODEL')]:
+                value = self.config_info.get(cfg_key)
+                if value and not os.environ.get(env_key):
+                    os.environ[env_key] = value
+            ai_summary.summary_generator = ai_summary.SummaryGenerator()
+            if ai_summary.summary_generator.is_available():
+                logging.info(f"🤖 AI summary generation enabled ({ai_summary.summary_generator.provider}: {ai_summary.summary_generator.model})")
             else:
-                logging.warning("⚠️ Groq API key not found - using manual summaries")
+                logging.warning("⚠️ No LLM API key found - using manual summaries")
 
             # Initialize database
             self._init_database()
@@ -1149,46 +1155,45 @@ Ready to go! 🎯
         if message['type'] != 'private':
             return False
 
-        user_id = str(message['sender_id'])
-        today = datetime.datetime.now().strftime('%Y-%m-%d')
-
         try:
-            # Check if user has any active prompts today
-            prompts = database.get_all_standup_prompts_for_date(today)
-
-            for prompt in prompts:
-                pending = prompt.get('pending_responses', [])
-                if user_id in pending:
-                    return True
-
-            return False
-
+            return self._find_pending_prompt(str(message['sender_id'])) is not None
         except Exception as e:
             logging.error(f"❌ Error checking standup response: {e}")
             return False
+
+    def _find_pending_prompt(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Find today's standup prompt still awaiting this user's answers.
+        Prompts are keyed by the channel's local date, which can differ from the
+        server's UTC date, so check the neighbouring days too.
+        """
+        utc_today = datetime.datetime.now(pytz.UTC).date()
+        for offset in (1, 0, -1):
+            date_str = (utc_today + datetime.timedelta(days=offset)).strftime('%Y-%m-%d')
+            for prompt in database.get_all_standup_prompts_for_date(date_str):
+                if user_id not in prompt.get('pending_responses', []):
+                    continue
+                channel = database.get_channel(prompt['zulip_stream_id'])
+                if self._channel_today(channel).strftime('%Y-%m-%d') == date_str:
+                    return prompt
+        return None
 
     def _handle_standup_response(self, message: Dict[str, Any], bot_handler: AbstractBotHandler) -> None:
         """Handle a standup response from a user."""
         user_id = str(message['sender_id'])
         user_email = message['sender_email']
         content = message['content'].strip()
-        today = datetime.datetime.now().strftime('%Y-%m-%d')
 
         logging.info(f"📝 Processing standup response from {user_email}")
 
         try:
             # Find which stream this response is for
-            prompts = database.get_all_standup_prompts_for_date(today)
-            target_stream_id = None
-
-            for prompt in prompts:
-                if user_id in prompt.get('pending_responses', []):
-                    target_stream_id = prompt['zulip_stream_id']
-                    break
-
-            if not target_stream_id:
+            prompt = self._find_pending_prompt(user_id)
+            if not prompt:
                 bot_handler.send_reply(message, "❌ No active standup found. Please wait for the next scheduled standup.")
                 return
+            target_stream_id = prompt['zulip_stream_id']
+            today = prompt['standup_date']
 
             # Store the response
             response_data = database.create_or_update_standup_response(
@@ -1346,8 +1351,7 @@ Ready to go! 🎯
                 return
 
             # Check if today is a holiday and we should skip
-            import datetime
-            today = datetime.date.today()
+            today = self._channel_today(channel)
             if not self._should_run_standup_on_date(today, channel):
                 skip_holidays = channel.get('skip_holidays', True)
                 holiday_country = channel.get('holiday_country', 'Nigeria')
@@ -1366,7 +1370,7 @@ Ready to go! 🎯
                 return
 
             stream_name = channel.get('stream_name', 'Unknown')
-            today = datetime.datetime.now().strftime('%Y-%m-%d')
+            today = today.strftime('%Y-%m-%d')
 
             # Create prompt record
             database.create_standup_prompt(stream_id, stream_name, today, participants.copy())
@@ -1442,14 +1446,15 @@ Please answer: **{first_question}**"""
 
             # Check if today is a holiday and we should skip
             channel = database.get_channel(stream_id)
-            if channel:
-                import datetime
-                today_date = datetime.date.today()
-                if not self._should_run_standup_on_date(today_date, channel):
-                    logging.info(f"📅 Skipping reminders for stream {stream_id} - Not a standup day")
-                    return
+            if not channel:
+                logging.error(f"❌ Channel {stream_id} not found for reminders")
+                return
+            today_date = self._channel_today(channel)
+            if not self._should_run_standup_on_date(today_date, channel):
+                logging.info(f"📅 Skipping reminders for stream {stream_id} - Not a standup day")
+                return
 
-            today = datetime.datetime.now().strftime('%Y-%m-%d')
+            today = today_date.strftime('%Y-%m-%d')
 
             # Get prompt data
             prompt_data = database.get_standup_prompt(stream_id, today)
@@ -1518,8 +1523,6 @@ Please respond to complete your standup before the summary is posted.
         try:
             logging.info(f"📊 Generating summary for stream {stream_id}")
 
-            today = datetime.datetime.now().strftime('%Y-%m-%d')
-
             # Get channel info
             channel = database.get_channel(stream_id)
             if not channel:
@@ -1527,93 +1530,83 @@ Please respond to complete your standup before the summary is posted.
                 return
 
             # Check if today is a holiday and we should skip
-            import datetime as dt
-            today_date = dt.date.today()
+            today_date = self._channel_today(channel)
             if not self._should_run_standup_on_date(today_date, channel):
                 logging.info(f"📅 Skipping summary for stream {stream_id} - Not a standup day")
                 return
 
+            today = today_date.strftime('%Y-%m-%d')
             stream_name = channel.get('stream_name', 'Unknown')
+            topic = f"Daily Standup Summary - {today}"
 
             # Calculate the last standup day for summary labels
-            last_date, last_day_description = self._get_last_standup_day(channel)
+            _, last_day_description = self._get_last_standup_day(channel)
+            questions = database.get_channel_questions(stream_id)
+            labels = [ai_summary.question_label(q, last_day_description) for q in questions]
 
-            # Get all responses for today
             responses = database.get_all_standup_responses_for_stream_and_date(stream_id, today)
+            prompt_data = database.get_standup_prompt(stream_id, today)
 
             # Get user details for names
-            client = self.bot_handler._client
-            users_response = client.get_users()
             users_map = {}
-
-            if users_response['result'] == 'success':
+            users_response = self.bot_handler._client.get_users()
+            if users_response.get('result') == 'success':
                 users_map = {u['user_id']: u for u in users_response.get('members', [])}
-
-            if not responses:
-                # No responses received
-                summary_content = f"""
-📭 **Daily Standup Summary - {today}**
-
-No standup responses were received today for **{stream_name}**.
-
-💡 *Tip: Team members can respond to standup prompts via private message with the bot.*
-"""
             else:
-                # Format responses for AI summary
-                formatted_responses = []
-                completed_responses = []
+                logging.error(f"❌ Failed to fetch users for summary: {users_response.get('msg')}")
 
-                for response in responses:
-                    user_id = response.get('user_id') or response.get('zulip_user_id')
-                    user_id_int = int(user_id) if user_id else None
-                    user_name = users_map.get(user_id_int, {}).get('full_name', f"User {user_id}")
-                    response_list = response.get('responses', [])
+            def name_of(uid: Any) -> str:
+                try:
+                    return users_map.get(int(uid), {}).get('full_name') or f"User {uid}"
+                except (TypeError, ValueError):
+                    return f"User {uid}"
 
-                    if len(response_list) >= 3:
-                        # Complete response
-                        formatted_responses.append({
-                            'name': user_name,
-                            'yesterday': response_list[0],
-                            'today': response_list[1],
-                            'blockers': response_list[2]
-                        })
-                        completed_responses.append(response)
+            # Every answer is kept, including partial standups: one section per
+            # configured question, labelled from the question itself.
+            formatted_responses = []
+            responded_ids = set()
+            for response in responses:
+                user_id = response.get('zulip_user_id') or response.get('user_id')
+                answers = [a for a in response.get('responses', []) if (a or '').strip()]
+                if not answers:
+                    continue
+                responded_ids.add(str(user_id))
+                sections = [(labels[i] if i < len(labels) else f"Note {i - len(labels) + 1}", a)
+                            for i, a in enumerate(answers)]
+                formatted_responses.append({
+                    'name': name_of(user_id),
+                    'sections': sections,
+                    'complete': len(answers) >= len(questions),
+                    'answered': min(len(answers), len(questions)),
+                    'total': len(questions),
+                })
 
-                # Generate summary using AI if available
-                if ai_summary.summary_generator.is_available() and formatted_responses:
-                    summary_content = ai_summary.summary_generator.generate_summary(formatted_responses, last_day_description)
+            participants = [str(p) for p in database.get_channel_participants(stream_id)]
+            if not participants and prompt_data:
+                participants = [str(p) for p in prompt_data.get('pending_responses', [])]
+            missing = [name_of(uid) for uid in participants if uid not in responded_ids]
+
+            if not formatted_responses:
+                summary_content = (f"📭 No standup responses were received today for **{stream_name}**.\n\n"
+                                   "💡 *Tip: Team members can respond to standup prompts via private message with the bot.*")
+            else:
+                if ai_summary.summary_generator.is_available():
+                    body = ai_summary.summary_generator.generate_summary(formatted_responses, last_day_description)
                 else:
-                    # Manual summary with dynamic last day description
-                    summary_content = self._generate_manual_summary(formatted_responses, today, stream_name, len(responses), last_day_description)
+                    body = ai_summary.summary_generator._generate_manual_summary(formatted_responses, last_day_description)
 
-            # Post summary to channel
-            self._send_stream_message(
-                self.bot_handler,
-                stream_name,
-                f"Daily Standup Summary - {today}",
-                summary_content
-            )
+                total = len(participants) or len(formatted_responses)
+                header = f"**{len(formatted_responses)}/{total} responded**"
+                if missing:
+                    header += f" · No update from: {', '.join(missing)}"
+                summary_content = f"{header}\n\n{body}"
 
-            # Mark summary as sent
+            self._send_stream_message(self.bot_handler, stream_name, topic, summary_content)
             database.mark_summary_sent(stream_id, today)
-
-            logging.info(f"📊 Posted summary for stream {stream_id}")
+            logging.info(f"📊 Posted summary for stream {stream_id} ({len(formatted_responses)} responses)")
 
         except Exception as e:
             logging.error(f"❌ Error generating summary for stream {stream_id}: {e}", exc_info=True)
-
-    def _generate_manual_summary(self, responses: List[Dict[str, str]], date: str, stream_name: str, total_responses: int, last_day_description: str = "yesterday") -> str:
-        """Generate a manual summary when AI is not available."""
-        if not responses:
-            return f"""
-📭 **Daily Standup Summary - {date}**
-
-No completed standup responses for **{stream_name}** today.
-
-*Total responses: {total_responses} (incomplete)*
-"""
-
-        return ai_summary.summary_generator._generate_manual_summary(responses, last_day_description)
 
     def _daily_maintenance(self) -> None:
         """Run daily maintenance tasks."""
@@ -1788,14 +1781,20 @@ No completed standup responses for **{stream_name}** today.
             logging.error(f"❌ Error checking if standup should run on {check_date}: {e}")
             return True  # Default to running if there's an error
 
+    def _channel_today(self, channel_config: Optional[Dict[str, Any]]) -> datetime.date:
+        """Today's date in the channel's timezone (the server runs in UTC)."""
+        tz_name = (channel_config or {}).get('timezone') or 'UTC'
+        try:
+            return datetime.datetime.now(pytz.timezone(tz_name)).date()
+        except Exception:
+            return datetime.datetime.now(pytz.UTC).date()
+
     def _get_last_standup_day(self, channel_config: Dict[str, Any]) -> Tuple[str, str]:
         """
         Calculate the last day standups were supposed to run based on configured days and holidays.
         Returns tuple of (date_string, day_description) for use in prompts.
         """
         try:
-            import datetime
-            
             days_config = channel_config.get('days', 'mon,tue,wed,thu,fri')
             allowed_days = self._parse_days_config(days_config)
             skip_holidays = channel_config.get('skip_holidays', True)
@@ -1807,7 +1806,7 @@ No completed standup responses for **{stream_name}** today.
                 allowed_days = [0, 1, 2, 3, 4]
             
             # Start from yesterday and work backwards
-            today = datetime.date.today()
+            today = self._channel_today(channel_config)
             check_date = today - datetime.timedelta(days=1)
             
             # Look back up to 14 days to find the last standup day
@@ -1840,8 +1839,7 @@ No completed standup responses for **{stream_name}** today.
             
         except Exception as e:
             logging.error(f"❌ Error calculating last standup day: {e}")
-            import datetime
-            return (datetime.date.today() - datetime.timedelta(days=1)).strftime('%Y-%m-%d'), "yesterday"
+            return (self._channel_today(channel_config) - datetime.timedelta(days=1)).strftime('%Y-%m-%d'), "yesterday"
 
     def _get_user_previous_commitments(self, user_id: str, stream_id: str, last_date: str) -> Optional[str]:
         """Get the user's commitments from the previous standup day."""
@@ -1938,14 +1936,34 @@ No completed standup responses for **{stream_name}** today.
         bot_handler.send_message(message)
 
     def _send_stream_message(self, bot_handler: AbstractBotHandler, stream: str, topic: str, content: str) -> None:
-        """Send a message to a stream."""
-        message = {
-            'type': 'stream',
-            'to': stream,
-            'subject': topic,
-            'content': content
-        }
-        bot_handler.send_message(message)
+        """Send a message to a stream, splitting at person boundaries if over Zulip's length limit."""
+        for chunk in self._split_message(content):
+            result = bot_handler.send_message({
+                'type': 'stream',
+                'to': stream,
+                'subject': topic,
+                'content': chunk,
+            })
+            if isinstance(result, dict) and result.get('result') not in (None, 'success'):
+                raise RuntimeError(f"Zulip rejected message to #{stream} > {topic}: {result.get('msg')}")
+
+    @staticmethod
+    def _split_message(content: str, limit: int = 9000) -> List[str]:
+        """Split long content into chunks under Zulip's 10,000 character limit."""
+        if len(content) <= limit:
+            return [content]
+        chunks, current = [], ''
+        for part in re.split(r'(?=^#### )', content, flags=re.M):
+            while len(part) > limit:  # a single oversized block
+                chunks.append(part[:limit])
+                part = part[limit:]
+            if current and len(current) + len(part) > limit:
+                chunks.append(current)
+                current = ''
+            current += part
+        if current:
+            chunks.append(current)
+        return [c for c in chunks if c.strip()]
 
     def _is_valid_time(self, time_str: str) -> bool:
         """Validate time format (HH:MM)."""

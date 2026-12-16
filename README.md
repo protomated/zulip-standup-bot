@@ -37,7 +37,7 @@ A production-ready bot that automates daily team standups in Zulip. Features aut
 - 🗓️ **Flexible Scheduling**: Configure custom days and automatic holiday handling
 - 🧠 **Smart Prompts**: Context-aware questions that adapt to gaps and holidays
 - ❓ **Customizable Questions**: Tailor standup questions to your team's workflow (1-5 questions)
-- 🤖 **AI-Powered Summaries**: Intelligent team summaries using OpenAI GPT or Groq
+- 🤖 **AI-Powered Summaries**: Intelligent team summaries using DeepSeek V4.1 Flash on Novita AI (or Groq)
 - 💾 **PostgreSQL/SQLite Support**: Reliable data storage with connection pooling
 - 🛡️ **Production Ready**: Comprehensive error handling, logging, and monitoring
 - 🐳 **Easy Deployment**: Docker, Docker Compose, and CapRover support
@@ -117,8 +117,8 @@ ZULIP_API_KEY=your_api_key_here
 ZULIP_SITE=https://your-zulip.com
 
 # AI Configuration (Optional - for smart summaries)
-OPENAI_API_KEY=sk-your_openai_key  # Or use Groq
-GROQ_API_KEY=gsk_your_groq_key     # Alternative to OpenAI
+NOVITA_API_KEY=your_novita_key     # AI summaries (DeepSeek V4.1 Flash)
+GROQ_API_KEY=gsk_your_groq_key     # Alternative provider
 
 # Database (Optional - defaults to SQLite)
 DATABASE_URL=postgresql://user:pass@localhost/standup
@@ -341,7 +341,7 @@ Use `/standup debug` to see if today is a holiday:
 - **Main Bot Handler** (`standup.py`): Core bot logic and command routing
 - **Database Layer** (`database.py`): PostgreSQL/SQLite operations with pooling
 - **Scheduler** (`APScheduler`): Timezone-aware job scheduling
-- **AI Integration** (`ai_summary.py`): OpenAI/Groq integration for summaries
+- **AI Integration** (`ai_summary.py`): OpenAI-compatible LLM integration (Novita/Groq) for summaries
 - **Configuration** (`config.py`): Environment and default settings
 
 ### Database Schema
@@ -437,7 +437,10 @@ sudo systemctl start standup-bot
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OPENAI_API_KEY` | None | OpenAI API key for AI summaries |
-| `GROQ_API_KEY` | None | Groq API key (alternative to OpenAI) |
+| `NOVITA_API_KEY` | None | Novita AI API key for AI summaries |
+| `LLM_MODEL` | `deepseek/deepseek-v4.1-flash` | Model used for summaries |
+| `LLM_PROVIDER` | auto | `novita` or `groq` (auto-detected from which key is set) |
+| `GROQ_API_KEY` | None | Groq API key (alternative provider) |
 | `DATABASE_URL` | SQLite file | PostgreSQL connection string |
 | `DEFAULT_TIMEZONE` | `Africa/Lagos` | Default timezone for new channels |
 | `DEFAULT_PROMPT_TIME` | `09:30` | Default time to send prompts |
@@ -466,9 +469,13 @@ DATABASE_URL=sqlite:///./data/standup.db
 OPENAI_API_KEY=sk-your-key-here
 OPENAI_MODEL=gpt-3.5-turbo
 
-# Groq (faster, lower cost)
+# Novita AI (default)
+NOVITA_API_KEY=your-novita-key
+LLM_MODEL=deepseek/deepseek-v4.1-flash
+
+# Groq (alternative)
 GROQ_API_KEY=gsk-your-key-here
-GROQ_MODEL=openai/gpt-oss-120b
+LLM_PROVIDER=groq
 ```
 
 ## 🔧 Customization
@@ -641,7 +648,7 @@ cp data/standup.db backup_$(date +%Y%m%d).db
 
 #### AI Summaries Not Working
 
-1. **Check API Key**: Verify `OPENAI_API_KEY` or `GROQ_API_KEY` is set
+1. **Check API Key**: Verify `NOVITA_API_KEY` or `GROQ_API_KEY` is set
 2. **Check Credits**: Ensure API account has sufficient credits
 3. **Review Logs**: Look for API error messages
 4. **Fallback Mode**: Bot continues with manual summaries
@@ -735,7 +742,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 - Built on the [Zulip Bot Framework](https://zulip.com/api/bots-guide)
 - Powered by [APScheduler](https://apscheduler.readthedocs.io/) for reliable scheduling
-- AI summaries by [OpenAI](https://openai.com/) and [Groq](https://groq.com/)
+- AI summaries by [Novita AI](https://novita.ai/) and [Groq](https://groq.com/)
 - Database support via [PostgreSQL](https://postgresql.org/) and [SQLite](https://sqlite.org/)
 
 ## 📞 Support

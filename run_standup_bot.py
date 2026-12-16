@@ -59,7 +59,7 @@ def check_required_env_vars():
         print("  ZULIP_API_KEY=your_api_key")
         print("  ZULIP_SITE=https://your-zulip.com")
         print("\nOptional variables:")
-        print("  GROQ_API_KEY=your_groq_key (for AI summaries)")
+        print("  NOVITA_API_KEY=your_novita_key (for AI summaries)")
         print("  SQLITE_DB_PATH=./data/standup.db")
         print("  DEFAULT_TIMEZONE=Africa/Lagos")
         return False
@@ -126,7 +126,7 @@ def run_bot_direct():
     print(f"📊 Database directory: {data_dir.absolute()}")
     print(f"🌍 Bot site: {os.getenv('ZULIP_SITE')}")
     print(f"📧 Bot email: {os.getenv('ZULIP_EMAIL')}")
-    print(f"🤖 AI summaries: {'✅ Enabled' if os.getenv('GROQ_API_KEY') else '❌ Disabled'}")
+    print(f"🤖 AI summaries: {'✅ Enabled' if (os.getenv('NOVITA_API_KEY') or os.getenv('GROQ_API_KEY')) else '❌ Disabled'}")
 
     # Build command to run the standup bot using our simple runner
     cmd = [
@@ -170,7 +170,7 @@ def main():
             print("  ZULIP_EMAIL     - Bot email address (required)")
             print("  ZULIP_API_KEY   - Bot API key (required)")
             print("  ZULIP_SITE      - Zulip server URL (required)")
-            print("  GROQ_API_KEY    - Groq API key for AI summaries (optional)")
+            print("  NOVITA_API_KEY  - Novita AI key for AI summaries (optional; or GROQ_API_KEY)")
             print("  SQLITE_DB_PATH  - Database file path (optional)")
             print("  LOG_LEVEL       - Logging level (optional, default: INFO)")
             return
