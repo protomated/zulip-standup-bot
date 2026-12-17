@@ -91,10 +91,14 @@ fi
 # Test module imports
 echo "🧪 Testing module imports..."
 export PYTHONPATH="/app/zulip_bots/zulip_bots/bots/standup:/app/zulip_bots/zulip_bots:/app:${PYTHONPATH}"
-python3 /app/test_imports.py
-
-if [ $? -ne 0 ]; then
-    echo "⚠️ Module import test failed, but continuing with standalone database initialization..."
+# Optional check: test_*.py is excluded by .dockerignore, and with `set -e`
+# a missing file or failed check must not abort startup.
+if [ -f /app/test_imports.py ]; then
+    python3 /app/test_imports.py || echo "⚠️ Module import test failed, continuing..."
+else
+    python3 -c "import standup, database, ai_summary" \
+        && echo "✅ Module imports OK" \
+        || echo "⚠️ Module import test failed, continuing..."
 fi
 
 # Initialize database using standalone script
