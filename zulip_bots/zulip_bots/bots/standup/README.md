@@ -45,6 +45,9 @@ This activates standup with default times (09:30 prompt, 11:45 reminder, 12:45 s
 - `/standup status` - Check configuration and next scheduled times
 - `/standup pause` - Temporarily pause standups
 - `/standup resume` - Resume paused standups
+- `/standup participants` - List who is in the standup
+- `/standup remove @user` - Remove someone from the standup (setup won't add them back)
+- `/standup add @user` - Add a channel subscriber, or undo a removal
 - `/standup timezone <tz>` - Set your timezone
 
 ### Configuration
@@ -93,12 +96,15 @@ This activates standup with default times (09:30 prompt, 11:45 reminder, 12:45 s
 - Automatically excludes bots from standup participants
 - Only includes human users in daily prompts and reminders
 - Maintains accurate participant counts and statistics
+- Before each prompt, removes anyone who is deactivated or has left the channel
+- New or returning subscribers are not added automatically: use `/standup add @user`
 
 ## 🏗️ Architecture
 
 ### Database Schema
 - **channels**: Stream configuration and settings
 - **channel_participants**: Team members for each channel
+- **channel_exclusions**: People removed with `/standup remove`
 - **standup_responses**: User responses with completion tracking
 - **standup_prompts**: Daily prompt tracking and pending responses
 - **users**: User preferences and timezones

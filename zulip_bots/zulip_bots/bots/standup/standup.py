@@ -51,6 +51,9 @@ class StandupHandler(AbstractBotHandler):
         • `/standup status` - Check configuration and next scheduled times
         • `/standup pause` - Temporarily pause standups
         • `/standup resume` - Resume paused standups
+        • `/standup participants` - List who is in the standup
+        • `/standup remove @user` - Remove someone from the standup
+        • `/standup add @user` - Add someone (back) to the standup
         • `/standup timezone <tz>` - Set your timezone (e.g., America/New_York)
 
         **Configuration:**
@@ -177,7 +180,7 @@ class StandupHandler(AbstractBotHandler):
             logging.info(f"📨 Message from {sender_email}: '{content}' (type: {message_type}, stream: {stream_name})")
 
             # DEBUG: Respond to ANY message mentioning the bot
-            if '@' in content and ('standup' in content.lower() or 'bot' in content.lower()):
+            if not content.startswith('/standup') and '@' in content and ('standup' in content.lower() or 'bot' in content.lower()):
                 logging.info("🔧 DEBUG: Bot mentioned, sending test response")
                 try:
                     bot_handler.send_reply(message, "🤖 DEBUG: I can see you mentioned me! Bot is working.")
@@ -245,6 +248,8 @@ class StandupHandler(AbstractBotHandler):
             'debug': self._handle_debug_command,
             'test-prompt': self._handle_test_prompt_command,
             'participants': self._handle_participants_command,
+            'remove': self._handle_remove_command,
+            'add': self._handle_add_command,
             'help': lambda m, b, a: bot_handler.send_reply(message, self.usage())
         }
 
@@ -345,11 +350,13 @@ class StandupHandler(AbstractBotHandler):
             users_map = {u['user_id']: u for u in users_response.get('members', [])}
             logging.info(f"👤 Got details for {len(users_map)} users")
 
-            # Filter out bots from subscribers
+            # Filter out bots, deactivated users and anyone removed with `/standup remove`
+            excluded = set(database.get_channel_exclusions(stream_id))
             subscribers = []
             for user_id in all_subscribers:
                 user = users_map.get(user_id)
-                if user and not user.get('is_bot', False):
+                if (user and not user.get('is_bot', False) and user.get('is_active', True)
+                        and str(user_id) not in excluded):
                     subscribers.append(user_id)
 
             logging.info(f"🤖 Filtered to {len(subscribers)} non-bot subscribers")
@@ -1139,7 +1146,8 @@ Ready to go! 🎯
 • Timezone: {channel.get('timezone', 'Africa/Lagos')}
 
 **💡 Management:**
-• Participants are automatically managed when using `/standup setup`
+• `/standup remove @user` / `/standup add @user` to change who is included
+• People who are deactivated or leave the channel are removed automatically
 • Individual users can set their timezone with `/standup timezone <tz>`
 """
 
@@ -1148,6 +1156,144 @@ Ready to go! 🎯
         except Exception as e:
             logging.error(f"❌ Participants error: {e}", exc_info=True)
             bot_handler.send_reply(message, "❌ Error retrieving participants.")
+
+    def _resolve_users(self, text: str, users: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """
+        Resolve @-mentions and email addresses to Zulip users.
+        Returns the matched users and a description of anything not matched.
+        """
+        found: Dict[int, Dict[str, Any]] = {}
+        problems = []
+
+        # Zulip writes mentions as @**Name**, or @**Name|id** when names clash
+        mention = re.compile(r'@_?\*\*(.+?)(?:\|(\d+))?\*\*')
+        lookups = []
+        for name, uid in mention.findall(text):
+            if uid:
+                lookups.append((name, [u for u in users if u['user_id'] == int(uid)]))
+            else:
+                lookups.append((name, [u for u in users if u['full_name'] == name]))
+        for token in mention.sub(' ', text).replace(',', ' ').split():
+            lookups.append((token, [
+                u for u in users
+                if token.lower() in ((u.get('email') or '').lower(), (u.get('delivery_email') or '').lower())
+            ]))
+
+        for label, matches in lookups:
+            if len(matches) == 1:
+                found[matches[0]['user_id']] = matches[0]
+            elif matches:
+                problems.append(f"{label} (matches several people, use their email)")
+            else:
+                problems.append(f"{label} (not found)")
+        return list(found.values()), problems
+
+    def _handle_remove_command(self, message: Dict[str, Any], bot_handler: AbstractBotHandler, args: List[str]) -> None:
+        """Remove people from the channel's standup."""
+        self._change_participants(message, bot_handler, args, adding=False)
+
+    def _handle_add_command(self, message: Dict[str, Any], bot_handler: AbstractBotHandler, args: List[str]) -> None:
+        """Add people to the channel's standup, undoing any earlier removal."""
+        self._change_participants(message, bot_handler, args, adding=True)
+
+    def _change_participants(self, message: Dict[str, Any], bot_handler: AbstractBotHandler,
+                             args: List[str], adding: bool) -> None:
+        """Shared implementation of `/standup add` and `/standup remove`."""
+        if message['type'] != 'stream':
+            bot_handler.send_reply(message, "❌ This command must be used in a channel.")
+            return
+
+        command = 'add' if adding else 'remove'
+        if not args:
+            bot_handler.send_reply(message, f"❌ Say who to {command}: `/standup {command} @user` (or their email).")
+            return
+
+        stream_id = str(message['stream_id'])
+        stream_name = message['display_recipient']
+
+        if not database.get_channel(stream_id):
+            bot_handler.send_reply(message, f"❌ Standup not configured for **{stream_name}**.\nUse `/standup setup` to get started!")
+            return
+
+        client = bot_handler._client
+        users_response = client.get_users()
+        if users_response['result'] != 'success':
+            bot_handler.send_reply(message, "❌ Failed to get user details.")
+            return
+
+        users, problems = self._resolve_users(' '.join(args), users_response.get('members', []))
+
+        subscriber_ids = None
+        if adding and users:
+            subscriber_ids = self._get_subscriber_ids(stream_id)
+            if subscriber_ids is None:
+                bot_handler.send_reply(message, "❌ Failed to get channel members.")
+                return
+
+        changed = []
+        for user in users:
+            user_id = str(user['user_id'])
+            name = user['full_name']
+            if adding:
+                if user.get('is_bot', False):
+                    problems.append(f"{name} (is a bot)")
+                elif not user.get('is_active', True):
+                    problems.append(f"{name} (account is deactivated)")
+                elif user['user_id'] not in subscriber_ids:
+                    problems.append(f"{name} (not subscribed to this channel)")
+                else:
+                    database.include_channel_participant(stream_id, user_id)
+                    changed.append(name)
+            elif database.exclude_channel_participant(stream_id, user_id):
+                changed.append(name)
+            else:
+                problems.append(f"{name} (was not a participant; setup will now skip them)")
+
+        lines = []
+        if changed:
+            names = ', '.join(f"**{name}**" for name in changed)
+            if adding:
+                lines.append(f"✅ In the standup for **{stream_name}**: {names}. They'll be included from the next prompt.")
+            else:
+                lines.append(f"✅ Removed from the standup for **{stream_name}**: {names}. "
+                             "Their past responses are kept. Use `/standup add @user` to undo.")
+        if problems:
+            lines.append(f"⚠️ {'Not added' if adding else 'Not removed'}: {', '.join(problems)}")
+        bot_handler.send_reply(message, '\n\n'.join(lines))
+
+    def _get_subscriber_ids(self, stream_id: str) -> Optional[Set[int]]:
+        """Get the channel's subscribers, or None if they can't be fetched."""
+        try:
+            # By ID rather than name, so a renamed channel still resolves
+            response = self.bot_handler._client.call_endpoint(url=f"streams/{int(stream_id)}/members", method="GET")
+        except Exception as e:
+            logging.error(f"❌ Failed to get subscribers for stream {stream_id}: {e}")
+            return None
+        if response.get('result') != 'success':
+            logging.error(f"❌ Failed to get subscribers for stream {stream_id}: {response.get('msg')}")
+            return None
+        return set(response.get('subscribers', []))
+
+    def _prune_inactive_participants(self, stream_id: str, participants: List[str],
+                                     users_map: Dict[int, Dict[str, Any]]) -> List[str]:
+        """
+        Drop participants who are deactivated or have left the channel and
+        return the rest. If the subscriber list is unavailable or empty, only
+        deactivated users are dropped, so an API problem can't empty a standup.
+        """
+        subscriber_ids = self._get_subscriber_ids(stream_id)
+
+        def is_inactive(user_id: str) -> bool:
+            uid = int(user_id)
+            if not users_map.get(uid, {}).get('is_active', True):
+                return True
+            return bool(subscriber_ids) and uid not in subscriber_ids
+
+        inactive = [uid for uid in participants if is_inactive(uid)]
+        if inactive:
+            database.prune_channel_participants(stream_id, inactive)
+            logging.info(f"🧹 Removed inactive participants from stream {stream_id}: {', '.join(inactive)}")
+        return [uid for uid in participants if uid not in inactive]
 
     def _is_standup_response(self, message: Dict[str, Any]) -> bool:
         """Check if message is a standup response."""
@@ -1369,6 +1515,17 @@ Ready to go! 🎯
                 logging.warning(f"⚠️ No participants found for stream {stream_id}")
                 return
 
+            # Get user details
+            client = self.bot_handler._client
+            users_response = client.get_users()
+            users_map = {}
+            if users_response['result'] == 'success':
+                users_map = {u['user_id']: u for u in users_response.get('members', [])}
+                participants = self._prune_inactive_participants(stream_id, participants, users_map)
+                if not participants:
+                    logging.warning(f"⚠️ No active participants left for stream {stream_id}")
+                    return
+
             stream_name = channel.get('stream_name', 'Unknown')
             today = today.strftime('%Y-%m-%d')
 
@@ -1385,15 +1542,9 @@ Ready to go! 🎯
             # Replace placeholder with the actual day description
             first_question = first_question.replace('{last_day}', last_day_description)
 
-            # Get user details
-            client = self.bot_handler._client
-            users_response = client.get_users()
-
             if users_response['result'] != 'success':
                 logging.error(f"❌ Failed to get user details for stream {stream_id}")
                 return
-
-            users_map = {u['user_id']: u for u in users_response.get('members', [])}
 
             # Send prompts to all participants
             successful_sends = 0
@@ -1469,7 +1620,9 @@ Please answer: **{first_question}**"""
             # Users who haven't responded at all
             no_response_users = [uid for uid in pending_responses if uid not in incomplete_users]
 
-            reminder_users = incomplete_users + no_response_users
+            # Skip anyone removed from the standup since the prompt went out
+            participants = set(database.get_channel_participants(stream_id))
+            reminder_users = [uid for uid in incomplete_users + no_response_users if uid in participants]
 
             if not reminder_users:
                 logging.info(f"✅ No reminders needed for stream {stream_id}")
@@ -1595,7 +1748,8 @@ Please respond to complete your standup before the summary is posted.
                 else:
                     body = ai_summary.summary_generator._generate_manual_summary(formatted_responses, last_day_description)
 
-                total = len(participants) or len(formatted_responses)
+                # Someone removed after answering still counts for today
+                total = len(set(participants) | responded_ids)
                 header = f"**{len(formatted_responses)}/{total} responded**"
                 if missing:
                     header += f" · No update from: {', '.join(missing)}"

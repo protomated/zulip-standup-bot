@@ -164,6 +164,18 @@ def create_tables(conn: sqlite3.Connection) -> None:
     )
     """)
 
+    # People removed with `/standup remove`; setup must not add them back
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS channel_exclusions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id INTEGER,
+        zulip_user_id TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE,
+        UNIQUE(channel_id, zulip_user_id)
+    )
+    """)
+
     # Create standup_responses table
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS standup_responses (
@@ -426,6 +438,90 @@ def get_channel_participants(channel_id: str) -> List[str]:
             (db_channel_id,)
         )
 
+        return [row[0] for row in cursor.fetchall()]
+
+def _get_channel_db_id(cursor: sqlite3.Cursor, stream_id: str) -> int:
+    """Map a Zulip stream ID to the channels table's primary key."""
+    cursor.execute("SELECT id FROM channels WHERE zulip_stream_id = ?", (stream_id,))
+    result = cursor.fetchone()
+    if result is None:
+        raise Exception(f"Channel {stream_id} not found")
+    return result[0]
+
+def prune_channel_participants(stream_id: str, user_ids: List[str]) -> None:
+    """Drop participants without excluding them, so setup can add them back."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        db_channel_id = _get_channel_db_id(cursor, stream_id)
+        cursor.executemany(
+            "DELETE FROM channel_participants WHERE channel_id = ? AND zulip_user_id = ?",
+            [(db_channel_id, user_id) for user_id in user_ids]
+        )
+        conn.commit()
+
+def exclude_channel_participant(stream_id: str, user_id: str) -> bool:
+    """
+    Remove a participant and remember the removal. Also clears them from open
+    prompts. Returns whether they were a participant.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        db_channel_id = _get_channel_db_id(cursor, stream_id)
+        cursor.execute(
+            "DELETE FROM channel_participants WHERE channel_id = ? AND zulip_user_id = ?",
+            (db_channel_id, user_id)
+        )
+        was_participant = cursor.rowcount > 0
+        cursor.execute(
+            "INSERT OR IGNORE INTO channel_exclusions (channel_id, zulip_user_id) VALUES (?, ?)",
+            (db_channel_id, user_id)
+        )
+
+        # Channel-local dates can trail UTC by a day
+        since = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1)).isoformat()
+        cursor.execute(
+            "SELECT id, pending_responses FROM standup_prompts WHERE zulip_stream_id = ? AND standup_date >= ?",
+            (stream_id, since)
+        )
+        for prompt in cursor.fetchall():
+            pending = json.loads(prompt['pending_responses'])
+            if user_id in pending:
+                pending.remove(user_id)
+                cursor.execute(
+                    "UPDATE standup_prompts SET pending_responses = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (json.dumps(pending), prompt['id'])
+                )
+
+        conn.commit()
+        return was_participant
+
+def include_channel_participant(stream_id: str, user_id: str) -> None:
+    """Add a participant and forget any earlier removal."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        db_channel_id = _get_channel_db_id(cursor, stream_id)
+        cursor.execute(
+            "DELETE FROM channel_exclusions WHERE channel_id = ? AND zulip_user_id = ?",
+            (db_channel_id, user_id)
+        )
+        cursor.execute(
+            "INSERT OR IGNORE INTO channel_participants (channel_id, zulip_user_id) VALUES (?, ?)",
+            (db_channel_id, user_id)
+        )
+        conn.commit()
+
+def get_channel_exclusions(stream_id: str) -> List[str]:
+    """Get the users removed from a channel's standup with `/standup remove`."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT e.zulip_user_id FROM channel_exclusions e
+            JOIN channels c ON c.id = e.channel_id
+            WHERE c.zulip_stream_id = ?
+            """,
+            (stream_id,)
+        )
         return [row[0] for row in cursor.fetchall()]
 
 # Standup prompt operations
