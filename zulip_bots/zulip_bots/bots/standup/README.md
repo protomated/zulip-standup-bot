@@ -41,6 +41,8 @@ This activates standup with default times (09:30 prompt, 11:45 reminder, 12:45 s
 - `/standup setup HH:MM` - Custom prompt time
 - `/standup setup HH:MM HH:MM HH:MM` - Custom prompt, reminder, cutoff
 
+Running setup again refreshes the participants and keeps saved settings, changing only the times you give.
+
 ### Management
 - `/standup status` - Check configuration and next scheduled times
 - `/standup pause` - Temporarily pause standups

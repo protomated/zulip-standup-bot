@@ -275,12 +275,16 @@ class StandupHandler(AbstractBotHandler):
             bot_handler.send_reply(message, "❌ This command must be used in a channel (stream).")
             return
 
-        # Default times
-        prompt_time = "09:30"
-        reminder_time = "11:45"
-        cutoff_time = "12:45"
+        stream_id = str(message['stream_id'])
+        stream_name = message['display_recipient']
 
-        logging.info(f"📅 Default times: prompt={prompt_time}, reminder={reminder_time}, cutoff={cutoff_time}")
+        # Running setup again keeps the saved settings, apart from any times given
+        saved = database.get_channel(stream_id) or {}
+        prompt_time = saved.get('prompt_time') or "09:30"
+        reminder_time = saved.get('reminder_time') or "11:45"
+        cutoff_time = saved.get('cutoff_time') or "12:45"
+
+        logging.info(f"📅 Starting times: prompt={prompt_time}, reminder={reminder_time}, cutoff={cutoff_time}")
 
         # Parse and validate arguments
         if args:
@@ -310,11 +314,8 @@ class StandupHandler(AbstractBotHandler):
             logging.error(f"❌ Invalid time sequence")
             bot_handler.send_reply(message,
                 f"❌ Times must be in order: prompt < reminder < cutoff\n"
-                f"You provided: {prompt_time} < {reminder_time} < {cutoff_time}")
+                f"These would be: {prompt_time} < {reminder_time} < {cutoff_time}")
             return
-
-        stream_id = str(message['stream_id'])
-        stream_name = message['display_recipient']
 
         logging.info(f"📊 Processing status command for stream {stream_id} ({stream_name})")
 
@@ -368,13 +369,14 @@ class StandupHandler(AbstractBotHandler):
 
             # Create channel configuration
             config_data = {
+                'stream_name': stream_name,
                 'prompt_time': prompt_time,
                 'cutoff_time': cutoff_time,
                 'reminder_time': reminder_time,
-                'timezone': 'Africa/Lagos',
-                'days': 'mon,tue,wed,thu,fri',  # Default to weekdays
-                'holiday_country': 'Nigeria',  # Default to Nigeria
-                'skip_holidays': True,  # Skip holidays by default
+                'timezone': saved.get('timezone') or 'Africa/Lagos',
+                'days': saved.get('days') or 'mon,tue,wed,thu,fri',  # Default to weekdays
+                'holiday_country': saved.get('holiday_country') or 'Nigeria',  # Default to Nigeria
+                'skip_holidays': bool(saved.get('skip_holidays', True)),  # Skip holidays by default
                 'is_active': True
             }
 
@@ -383,6 +385,7 @@ class StandupHandler(AbstractBotHandler):
             # Store in database
             logging.info("💾 Storing channel in database")
             database.get_or_create_channel(stream_id, stream_name, config_data)
+            database.update_channel(stream_id, config_data)
             database.add_channel_participants(stream_id, [str(uid) for uid in subscribers])
 
             # Schedule the standup
@@ -398,13 +401,19 @@ class StandupHandler(AbstractBotHandler):
             if len(subscribers) > 10:
                 participant_list += f"\n• ... and {len(subscribers) - 10} more"
 
+            days_display = self._format_days_display(self._parse_days_config(config_data['days']))
+            if config_data['skip_holidays']:
+                holiday_info = f"Automatically skips {config_data['holiday_country']} holidays."
+            else:
+                holiday_info = "Holiday skipping is off."
+
             logging.info("📤 Sending success message")
             # Success message
             bot_handler.send_reply(message, f"""
 🎉 **Standup activated for {stream_name}!**
 
 **⏰ Schedule:**
-• **Days:** Weekdays (Mon-Fri)
+• **Days:** {days_display}
 • **Prompt:** {self._format_time_with_timezone(prompt_time, config_data['timezone'])} (questions sent to team)
 • **Reminder:** {self._format_time_with_timezone(reminder_time, config_data['timezone'])} (for non-responders)
 • **Summary:** {self._format_time_with_timezone(cutoff_time, config_data['timezone'])} (posted to channel)
@@ -413,7 +422,7 @@ class StandupHandler(AbstractBotHandler):
 {participant_list}
 
 **🚀 What happens next:**
-• Daily prompts will be sent automatically on weekdays
+• Daily prompts will be sent automatically on the days above
 • Team members respond via private message
 • AI-powered summary posted to this channel
 
@@ -424,7 +433,7 @@ class StandupHandler(AbstractBotHandler):
 • `/standup config holidays US` - Change holiday country
 • `/standup status` - Check configuration anytime
 
-**🎉 Holiday Support:** Automatically skips Nigerian holidays by default!
+**🎉 Holiday Support:** {holiday_info}
 
 Ready to go! 🎯
 """)
@@ -664,7 +673,7 @@ Ready to go! 🎯
                 return
 
             # Resume the standup
-            database.update_channel(stream_id, {'is_active': True})
+            channel = database.update_channel(stream_id, {'is_active': True})
             self._schedule_standup_for_channel(stream_id, channel)
 
             bot_handler.send_reply(message, f"✅ **Standup resumed for {stream_name}**\n\nDaily standups will continue as scheduled.")

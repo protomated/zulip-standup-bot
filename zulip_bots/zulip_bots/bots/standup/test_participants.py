@@ -114,6 +114,45 @@ class ParticipantTests(unittest.TestCase):
         self.assertIn("not subscribed", self.run_command("/standup add @**Sam|4**"))
         self.assertEqual(self.participants(), ["1", "2", "3"])
 
+    def scheduled(self):
+        """Map each scheduled job to its trigger."""
+        return {c[1]["id"]: str(c[0][1]) + str(c[0][1].timezone)
+                for c in self.bot.scheduler.add_job.call_args_list}
+
+    def test_resume_schedules_jobs(self):
+        self.run_command("/standup pause")
+        self.bot.scheduler.add_job.reset_mock()
+        self.assertIn("resumed", self.run_command("/standup resume"))
+        self.assertEqual(sorted(self.scheduled()), [f"{j}_{STREAM}" for j in ("prompt", "reminder", "summary")])
+
+    def test_setup_again_keeps_saved_settings(self):
+        saved = {"prompt_time": "08:00", "reminder_time": "10:00", "cutoff_time": "11:00",
+                 "timezone": "America/New_York", "days": "mon,wed", "holiday_country": "US",
+                 "skip_holidays": False, "is_active": False}
+        database.update_channel(STREAM, saved)
+        reply = self.run_command("/standup setup")
+        self.assertIn("Holiday skipping is off", reply)
+        channel = database.get_channel(STREAM)
+        self.assertEqual({k: channel[k] for k in saved}, {**saved, "is_active": True})
+        job = self.scheduled()[f"prompt_{STREAM}"]
+        for part in ("day_of_week='0,2'", "hour='8'", "America/New_York"):
+            self.assertIn(part, job)
+
+    def test_setup_again_saves_given_times(self):
+        self.run_command("/standup setup 07:15")
+        channel = database.get_channel(STREAM)
+        self.assertEqual((channel["prompt_time"], channel["reminder_time"]), ("07:15", "11:45"))
+        self.assertIn("minute='15'", self.scheduled()[f"prompt_{STREAM}"])
+
+    def test_first_setup_uses_defaults(self):
+        with database.get_db_connection() as conn:
+            conn.execute("DELETE FROM channels")
+            conn.commit()
+        self.assertIn("Weekdays", self.run_command("/standup setup"))
+        channel = database.get_channel(STREAM)
+        self.assertEqual((channel["prompt_time"], channel["timezone"], channel["days"]),
+                         ("09:30", "Africa/Lagos", "mon,tue,wed,thu,fri"))
+
 
 if __name__ == "__main__":
     unittest.main()
